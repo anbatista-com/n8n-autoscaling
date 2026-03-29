@@ -1,0 +1,378 @@
+version: '3.8'
+
+volumes:
+  postgres_data:
+  redis_data:
+  n8n_main:
+  n8n_webhook:
+  backup_data:
+
+
+networks:
+  network_public:
+    driver: overlay
+    attachable: true
+  shark:
+    external: true
+
+configs:
+  init_pgvector:
+    file: ./init-pgvector.sql/init.sql
+  init_postgres:
+    file: ./init-postgres.sh
+  env_file:
+    file: ./.env
+
+x-logging: &default-logging
+  driver: ${LOG_DRIVER:-json-file}
+  options:
+    max-size: ${LOG_MAX_SIZE:-10m}
+    max-file: ${LOG_MAX_FILE:-3}
+
+x-deploy-default: &deploy-default
+  mode: replicated
+  replicas: 1
+  restart_policy:
+    condition: any
+    delay: 5s
+    max_attempts: 3
+    window: 120s
+
+x-n8n: &service-n8n
+  image: custom-n8n:latest
+  build:
+    context: .
+    dockerfile: Dockerfile
+  user: root:root
+  deploy: *deploy-default
+  logging: *default-logging
+  networks:
+    - network_public
+    - shark
+  environment:
+    - N8N_DIAGNOSTICS_ENABLED=${N8N_DIAGNOSTICS_ENABLED}
+    - N8N_MIGRATE_FS_STORAGE_PATH=true
+    - N8N_USER_FOLDER=${N8N_USER_FOLDER}
+    - N8N_SECURE_COOKIE=${N8N_SECURE_COOKIE}
+    - N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=${N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS}
+    - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY} # You need to create your own encryption key
+    - N8N_HOST=${N8N_HOST}
+    - N8N_PROTOCOL=${N8N_PROTOCOL}
+    - N8N_WEBHOOK=${N8N_WEBHOOK}
+    - N8N_WEBHOOK_URL=${N8N_WEBHOOK_URL}
+    - WEBHOOK_URL=${WEBHOOK_URL}
+    - N8N_EDITOR_BASE_URL=${N8N_EDITOR_BASE_URL}
+    - N8N_DATA_TABLES_MAX_SIZE_BYTES=${N8N_DATA_TABLES_MAX_SIZE_BYTES}
+    # Queue mode config
+    - EXECUTIONS_MODE=${EXECUTIONS_MODE}
+    - QUEUE_BULL_REDIS_HOST=${QUEUE_BULL_REDIS_HOST}
+    - QUEUE_BULL_REDIS_PASSWORD=${REDIS_PASSWORD}
+    - QUEUE_HEALTH_CHECK_ACTIVE=${QUEUE_HEALTH_CHECK_ACTIVE}
+    - N8N_QUEUE_BULL_GRACEFULSHUTDOWNTIMEOUT=${N8N_QUEUE_BULL_GRACEFULSHUTDOWNTIMEOUT}
+    - N8N_GRACEFUL_SHUTDOWN_TIMEOUT=${N8N_GRACEFUL_SHUTDOWN_TIMEOUT}
+    # Execution data config
+    - EXECUTIONS_DATA_SAVE_ON_SUCCESS=${EXECUTIONS_DATA_SAVE_ON_SUCCESS}
+    - EXECUTIONS_DATA_SAVE_ON_ERROR=${EXECUTIONS_DATA_SAVE_ON_ERROR}
+    - EXECUTIONS_DATA_SAVE_ON_PROGRESS=${EXECUTIONS_DATA_SAVE_ON_PROGRESS}
+    - EXECUTIONS_DATA_PRUNE=${EXECUTIONS_DATA_PRUNE}
+    - EXECUTIONS_DATA_MAX_AGE=${EXECUTIONS_DATA_MAX_AGE}
+    - EXECUTIONS_DATA_PRUNE_MAX_COUNT=${EXECUTIONS_DATA_PRUNE_MAX_COUNT}
+    - EXECUTIONS_DATA_HARD_DELETE_BUFFER=${EXECUTIONS_DATA_HARD_DELETE_BUFFER}
+    # DB config
+    - DB_TYPE=${DB_TYPE}
+    - DB_POSTGRESDB_HOST=${POSTGRES_HOST}
+    - DB_POSTGRESDB_DATABASE=${POSTGRES_DB}
+    - DB_POSTGRESDB_USER=${POSTGRES_USER}
+    - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+    # Task Runner config (n8n 2.0 external mode)
+    - OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS=${OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS}
+    # Community nodes
+    - N8N_COMMUNITY_PACKAGES_ENABLED=${N8N_COMMUNITY_PACKAGES_ENABLED:-true}
+    - N8N_COMMUNITY_PACKAGES_ALLOW_TOOL_USAGE=${N8N_COMMUNITY_PACKAGES_ALLOW_TOOL_USAGE:-true}
+    # Task Runner config (n8n 2.0 external mode)
+    - N8N_RUNNERS_MODE=external
+    - N8N_RUNNERS_BROKER_LISTEN_ADDRESS=0.0.0.0
+    - N8N_RUNNERS_AUTH_TOKEN=${N8N_RUNNERS_AUTH_TOKEN}
+    - N8N_RUNNERS_ALLOW_PROTOTYPE_MUTATION=true
+    - N8N_RUNNERS_INSECURE_MODE=true
+
+# Task runner base configuration for n8n 2.0
+x-task-runner: &service-task-runner
+  image: custom-n8n-runner:latest
+  build:
+    context: .
+    dockerfile: Dockerfile.runner
+  deploy: *deploy-default
+  logging: *default-logging
+  networks:
+    - network_public
+    - shark
+  environment:
+    - N8N_RUNNERS_AUTH_TOKEN=${N8N_RUNNERS_AUTH_TOKEN}
+    - N8N_RUNNERS_MAX_CONCURRENCY=${N8N_RUNNERS_MAX_CONCURRENCY}
+    - N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT=${N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT}
+    - NODE_FUNCTION_ALLOW_EXTERNAL=${NODE_FUNCTION_ALLOW_EXTERNAL:-}
+    - PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
+    - PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium-browser
+    - N8N_RUNNERS_ALLOW_PROTOTYPE_MUTATION=true
+    - N8N_RUNNERS_INSECURE_MODE=true
+
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    deploy: *deploy-default
+    logging: *default-logging
+    networks:
+      - network_public
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+
+  redis:
+    image: redis:8-alpine
+    deploy: *deploy-default
+    logging: *default-logging
+    command: redis-server --requirepass "${REDIS_PASSWORD}"
+    ports:
+      - "${TAILSCALE_IP:-127.0.0.1}:6379:6379"
+    healthcheck:
+      test: [ "CMD", "redis-cli", "--no-auth-warning", "-a", "${REDIS_PASSWORD}", "ping" ]
+      interval: 1s
+      timeout: 3s
+    volumes:
+      - redis_data:/data
+    networks:
+      - network_public
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    deploy: *deploy-default
+    logging: *default-logging
+    ports:
+      - "${TAILSCALE_IP:-127.0.0.1}:5432:5432"
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB}
+      - POSTGRES_USER=${POSTGRES_ADMIN_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_ADMIN_PASSWORD}
+      - PGDATA=${PGDATA}
+      - POSTGRES_HOST_AUTH_METHOD=scram-sha-256
+      - POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=scram-sha-256
+      # App user creation (used by init-postgres.sh)
+      - POSTGRES_APP_DB=${POSTGRES_APP_DB:-}
+      - POSTGRES_APP_USER=${POSTGRES_APP_USER:-}
+      - POSTGRES_APP_PASSWORD=${POSTGRES_APP_PASSWORD:-}
+    #      - POSTGRES_HOST=0.0.0.0 # Listen on all interfaces inside container
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    configs:
+      - source: init_pgvector
+        target: /docker-entrypoint-initdb.d/01-init-pgvector.sql
+      - source: init_postgres
+        target: /docker-entrypoint-initdb.d/02-init-postgres.sh
+        mode: 0755
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-postgres}" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - network_public
+      - shark
+
+  n8n:
+    <<: *service-n8n
+    ports:
+      - "${TAILSCALE_IP:-127.0.0.1}:5678:5678"
+    volumes:
+      - n8n_main:/n8n
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - network_public
+      - shark
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q --spider http://localhost:5678/healthz || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  # No task runner needed for main instance - all executions are offloaded to workers
+  # (OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS=true)
+
+  n8n-webhook:
+    <<: *service-n8n
+    command: webhook
+    volumes:
+      - n8n_webhook:/n8n
+    depends_on:
+      - n8n
+      - postgres
+      - redis
+    networks:
+      - network_public
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q --spider http://localhost:5678/healthz || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  n8n-worker:
+    <<: *service-n8n
+    stop_grace_period: 5m
+    command: worker
+    volumes:
+      - n8n_main:/n8n
+    depends_on:
+      - n8n
+      - postgres
+      - redis
+    networks:
+      - network_public
+      - shark
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q --spider http://localhost:5678/healthz || exit 1" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # Task runner sidecar for workers (n8n 2.0 requirement)
+  # Must be scaled 1:1 with n8n-worker
+  n8n-worker-runner:
+    <<: *service-task-runner
+    environment:
+      - N8N_RUNNERS_AUTH_TOKEN=${N8N_RUNNERS_AUTH_TOKEN}
+      - N8N_RUNNERS_TASK_BROKER_URI=http://n8n-worker:5679
+      - N8N_RUNNERS_MAX_CONCURRENCY=${N8N_RUNNERS_MAX_CONCURRENCY}
+      - N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT=${N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT}
+      - NODE_FUNCTION_ALLOW_EXTERNAL=${NODE_FUNCTION_ALLOW_EXTERNAL:-}
+      - PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
+      - PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium-browser
+      - N8N_RUNNERS_ALLOW_PROTOTYPE_MUTATION=true
+      - N8N_RUNNERS_INSECURE_MODE=true
+    depends_on:
+      - n8n-worker
+    healthcheck:
+      test: [ "CMD-SHELL", "pgrep -f 'node.*runner' || exit 1" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  n8n-backup:
+    image: custom-n8n-backup:latest
+    build:
+      context: .
+      dockerfile: backup/Dockerfile
+    deploy: *deploy-default
+    logging: *default-logging
+    volumes:
+      - n8n_main:/data/n8n_main:ro
+      - n8n_webhook:/data/n8n_webhook:ro
+      - redis_data:/data/redis:ro
+      - backup_data:/backups
+    #      - ./backup/rclone.conf:/config/rclone/rclone.conf:ro  # Uncomment after creating rclone.conf from rclone.conf.example
+    environment:
+      - POSTGRES_HOST=${POSTGRES_HOST}
+      - POSTGRES_DB=${POSTGRES_DB}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - REDIS_HOST=${REDIS_HOST}
+      - REDIS_PORT=${REDIS_PORT}
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - BACKUP_SCHEDULE=${BACKUP_SCHEDULE:-0 2 * * *}
+      - BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-30}
+      - BACKUP_ENCRYPTION_KEY=${BACKUP_ENCRYPTION_KEY:-}
+      - BACKUP_RCLONE_DESTINATIONS=${BACKUP_RCLONE_DESTINATIONS:-}
+      - BACKUP_RUN_ON_START=${BACKUP_RUN_ON_START:-false}
+      - BACKUP_DELETE_LOCAL_AFTER_UPLOAD=${BACKUP_DELETE_LOCAL_AFTER_UPLOAD:-false}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - SMTP_TO=${SMTP_TO:-}
+      - BACKUP_WEBHOOK_URL=${BACKUP_WEBHOOK_URL:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - network_public
+
+  redis-monitor:
+    image: custom-redis-monitor:latest
+    build:
+      context: .
+      dockerfile: monitor/monitor.Dockerfile
+    deploy: *deploy-default
+    logging: *default-logging
+    depends_on:
+      - redis
+    networks:
+      - network_public
+    environment:
+      # These are defaults from monitor.Dockerfile, can be overridden here if needed
+      - REDIS_HOST=${REDIS_HOST}
+      - REDIS_PORT=${REDIS_PORT}
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - QUEUE_NAME_PREFIX=${QUEUE_NAME_PREFIX}
+      - QUEUE_NAME=${QUEUE_NAME}
+      - POLL_INTERVAL_SECONDS=${POLL_INTERVAL_SECONDS}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+
+  n8n-autoscaler:
+    image: custom-n8n-autoscaler:latest
+    build:
+      context: .
+      dockerfile: autoscaler/Dockerfile
+      args:
+        - REDIS_HOST=${REDIS_HOST}
+        - REDIS_PORT=${REDIS_PORT}
+        - QUEUE_NAME_PREFIX=${QUEUE_NAME_PREFIX}
+        - QUEUE_NAME=${QUEUE_NAME}
+        - N8N_WORKER_SERVICE_NAME=${N8N_WORKER_SERVICE_NAME}
+        - COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME}
+    deploy:
+      mode: replicated
+      replicas: 1
+      restart_policy:
+        condition: any
+      placement:
+        constraints:
+          - node.role == manager
+    logging: *default-logging
+    environment:
+      - REDIS_HOST=${REDIS_HOST}
+      - REDIS_PORT=${REDIS_PORT}
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - QUEUE_NAME_PREFIX=${QUEUE_NAME_PREFIX}
+      - QUEUE_NAME=${QUEUE_NAME}
+      - N8N_WORKER_SERVICE_NAME=${N8N_WORKER_SERVICE_NAME} # Service name in this docker-compose file
+      - N8N_WORKER_RUNNER_SERVICE_NAME=${N8N_WORKER_RUNNER_SERVICE_NAME} # Task runner sidecar (n8n 2.0)
+      - COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME} # Crucial: Should match your project name
+      - COMPOSE_FILE_PATH=/app/docker-compose.yml # Path to compose file in mounted project
+      - MIN_REPLICAS=${MIN_REPLICAS}
+      - MAX_REPLICAS=${MAX_REPLICAS} # Adjust as needed
+      - SCALE_UP_QUEUE_THRESHOLD=${SCALE_UP_QUEUE_THRESHOLD} # Scale up if queue length > 5
+      - SCALE_DOWN_QUEUE_THRESHOLD=${SCALE_DOWN_QUEUE_THRESHOLD} # Scale down if queue length < 2
+      - POLLING_INTERVAL_SECONDS=${POLLING_INTERVAL_SECONDS} # Check every 30 seconds
+      - COOLDOWN_PERIOD_SECONDS=${COOLDOWN_PERIOD_SECONDS} # Wait 3 minutes after a scaling action
+      - LOG_LEVEL=${LOG_LEVEL:-INFO} # DEBUG for diagnostics, INFO for production
+      - NODE_FUNCTION_ALLOW_EXTERNAL=ajv,ajv-formats,puppeteer-core,playwright-core
+      - PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
+      - PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
+      - N8N_QUEUE_BULL_GRACEFULSHUTDOWNTIMEOUT=${N8N_QUEUE_BULL_GRACEFULSHUTDOWNTIMEOUT}
+      - N8N_GRACEFUL_SHUTDOWN_TIMEOUT=${N8N_GRACEFUL_SHUTDOWN_TIMEOUT}
+    volumes:
+      - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+    configs:
+      - source: env_file
+        target: /app/.env
+    depends_on:
+      - redis
+      - n8n-worker
+    networks:
+      - network_public
